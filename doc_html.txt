@@ -1,0 +1,998 @@
+
+from __future__ import annotations
+
+import base64
+import html
+import mimetypes
+import posixpath
+import re
+import zipfile
+
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+
+NS = {
+    "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "pic": "http://schemas.openxmlformats.org/drawingml/2006/picture",
+}
+
+W = "{" + NS["w"] + "}"
+R = "{" + NS["r"] + "}"
+A = "{" + NS["a"] + "}"
+
+
+def qn(tag: str) -> str:
+    return W + tag
+
+
+def attr(el: ET.Element | None, name: str, namespace: str = W) -> str | None:
+    return el.attrib.get(namespace + name) if el is not None else None
+
+
+def read_xml(z: zipfile.ZipFile, path: str) -> ET.Element | None:
+    try:
+        return ET.fromstring(z.read(path))
+    except KeyError:
+        return None
+
+
+def escape_text(value: str) -> str:
+    return html.escape(value, quote=False)
+
+
+@dataclass
+class StyleInfo:
+    name: str = ""
+    style_type: str = ""
+    based_on: str | None = None
+    outline_level: int | None = None
+    run_css: tuple[str, ...] = ()
+    run_wrappers: tuple[str, ...] = ()
+    para_css: tuple[str, ...] = ()
+
+
+class DocxHtmlConverter:
+
+    def __init__(self, docx_path: str | Path):
+        self.docx_path = Path(docx_path)
+        self.rels: dict[str, dict[str, str]] = {}
+        self.styles: dict[str, StyleInfo] = {}
+        self.numbering: dict[str, dict[str, dict]] = {}
+        self.number_counters: defaultdict[tuple[str, str], int] = defaultdict(int)
+        self.images: dict[str, str] = {}
+        self.z: zipfile.ZipFile | None = None
+
+    # ---------------------------------------------------------
+    # MAIN CONVERSION
+    # ---------------------------------------------------------
+
+    def convert(self, output_html_path: str | Path) -> Path:
+        output_html_path = Path(output_html_path)
+        output_html_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with zipfile.ZipFile(self.docx_path, "r") as z:
+            self.z = z
+            document_xml = read_xml(z, "word/document.xml")
+
+            if document_xml is None:
+                raise ValueError("word/document.xml not found. Is this a valid DOCX file?")
+
+            self._load_relationships(z)
+            self._load_styles(z)
+            self._load_numbering(z)
+
+            body = document_xml.find(qn("body"))
+            if body is None:
+                raise ValueError("Document body not found")
+
+            html_parts: list[str] = []
+
+            for child in list(body):
+                if child.tag == qn("p"):
+                    para = self.paragraph_html(child)
+                    if para:
+                        html_parts.append(para)
+                elif child.tag == qn("tbl"):
+                    html_parts.append(self.table_html(child))
+
+        html_doc = self.wrap_html("\n".join(html_parts))
+        output_html_path.write_text(html_doc, encoding="utf-8")
+        return output_html_path
+
+    # ---------------------------------------------------------
+    # RELATIONSHIPS
+    # ---------------------------------------------------------
+
+    def _load_relationships(self, z: zipfile.ZipFile) -> None:
+        rels_xml = read_xml(z, "word/_rels/document.xml.rels")
+        if rels_xml is None:
+            return
+
+        for rel in rels_xml:
+            rid = rel.attrib.get("Id")
+            if rid:
+                self.rels[rid] = dict(rel.attrib)
+
+    # ---------------------------------------------------------
+    # STYLES
+    # ---------------------------------------------------------
+
+    def _load_styles(self, z: zipfile.ZipFile) -> None:
+        styles_xml = read_xml(z, "word/styles.xml")
+        if styles_xml is None:
+            return
+
+        for st in styles_xml.findall(qn("style")):
+            sid = attr(st, "styleId")
+            if not sid:
+                continue
+
+            name_el = st.find(qn("name"))
+            based_on_el = st.find(qn("basedOn"))
+            ppr = st.find(qn("pPr"))
+            rpr = st.find(qn("rPr"))
+
+            outline = None
+            para_css: list[str] = []
+
+            if ppr is not None:
+                ol = ppr.find(qn("outlineLvl"))
+                if ol is not None:
+                    try:
+                        outline = int(attr(ol, "val") or "0") + 1
+                    except ValueError:
+                        outline = None
+
+                jc = ppr.find(qn("jc"))
+                jc_val = attr(jc, "val")
+                if jc_val:
+                    para_css.extend(self.align_css(jc_val))
+
+            run_css, wrappers = self.run_format(rpr)
+
+            self.styles[sid] = StyleInfo(
+                name=attr(name_el, "val") or sid,
+                style_type=attr(st, "type") or "",
+                based_on=attr(based_on_el, "val") if based_on_el is not None else None,
+                outline_level=outline,
+                run_css=tuple(run_css),
+                run_wrappers=tuple(wrappers),
+                para_css=tuple(para_css),
+            )
+
+    def get_style_info(self, style_id: str | None, visited: set[str] | None = None) -> StyleInfo | None:
+        if not style_id or style_id not in self.styles:
+            return None
+
+        visited = visited or set()
+        if style_id in visited:
+            return self.styles[style_id]
+
+        visited.add(style_id)
+        info = self.styles[style_id]
+
+        if not info.based_on:
+            return info
+
+        parent = self.get_style_info(info.based_on, visited)
+        if parent is None:
+            return info
+
+        return StyleInfo(
+            name=info.name,
+            style_type=info.style_type,
+            based_on=info.based_on,
+            outline_level=info.outline_level if info.outline_level is not None else parent.outline_level,
+            run_css=parent.run_css + info.run_css,
+            run_wrappers=parent.run_wrappers + info.run_wrappers,
+            para_css=parent.para_css + info.para_css,
+        )
+
+    # ---------------------------------------------------------
+    # NUMBERING XML
+    # ---------------------------------------------------------
+
+    def _load_numbering(self, z: zipfile.ZipFile) -> None:
+        numbering_xml = read_xml(z, "word/numbering.xml")
+        if numbering_xml is None:
+            return
+
+        abstract: dict[str, dict[str, dict]] = {}
+
+        for abs_num in numbering_xml.findall(qn("abstractNum")):
+            abs_id = attr(abs_num, "abstractNumId")
+            if not abs_id:
+                continue
+
+            levels: dict[str, dict] = {}
+
+            for lvl in abs_num.findall(qn("lvl")):
+                ilvl = attr(lvl, "ilvl") or "0"
+                fmt_el = lvl.find(qn("numFmt"))
+                text_el = lvl.find(qn("lvlText"))
+                start_el = lvl.find(qn("start"))
+                ppr = lvl.find(qn("pPr"))
+
+                fmt = attr(fmt_el, "val") if fmt_el is not None else "bullet"
+                lvl_text = attr(text_el, "val") if text_el is not None else None
+
+                try:
+                    start = int(attr(start_el, "val") or "1")
+                except ValueError:
+                    start = 1
+
+                indent_left = None
+                hanging = None
+
+                if ppr is not None:
+                    ind = ppr.find(qn("ind"))
+                    if ind is not None:
+                        indent_left = attr(ind, "left")
+                        hanging = attr(ind, "hanging")
+
+                levels[ilvl] = {
+                    "fmt": fmt or "bullet",
+                    "text": lvl_text,
+                    "start": start,
+                    "indent_left": indent_left,
+                    "hanging": hanging,
+                }
+
+            abstract[abs_id] = levels
+
+        for num in numbering_xml.findall(qn("num")):
+            num_id = attr(num, "numId")
+            abs_el = num.find(qn("abstractNumId"))
+            abs_id = attr(abs_el, "val") if abs_el is not None else None
+
+            if not num_id or not abs_id or abs_id not in abstract:
+                continue
+
+            levels = {key: dict(value) for key, value in abstract[abs_id].items()}
+
+            for override in num.findall(qn("lvlOverride")):
+                ilvl = attr(override, "ilvl") or "0"
+
+                if ilvl not in levels:
+                    levels[ilvl] = {
+                        "fmt": "decimal",
+                        "text": None,
+                        "start": 1,
+                        "indent_left": None,
+                        "hanging": None,
+                    }
+
+                start_override = override.find(qn("startOverride"))
+                if start_override is not None:
+                    try:
+                        levels[ilvl]["start"] = int(attr(start_override, "val") or "1")
+                    except ValueError:
+                        pass
+
+                lvl_override = override.find(qn("lvl"))
+                if lvl_override is not None:
+                    fmt_el = lvl_override.find(qn("numFmt"))
+                    text_el = lvl_override.find(qn("lvlText"))
+                    start_el = lvl_override.find(qn("start"))
+
+                    if fmt_el is not None:
+                        levels[ilvl]["fmt"] = attr(fmt_el, "val") or "decimal"
+                    if text_el is not None:
+                        levels[ilvl]["text"] = attr(text_el, "val")
+                    if start_el is not None:
+                        try:
+                            levels[ilvl]["start"] = int(attr(start_el, "val") or "1")
+                        except ValueError:
+                            pass
+
+            self.numbering[num_id] = levels
+
+    # ---------------------------------------------------------
+    # NUMBER FORMATTING
+    # ---------------------------------------------------------
+
+    @staticmethod
+    def roman_number(value: int) -> str:
+        if value <= 0:
+            return str(value)
+
+        values = [
+            (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+            (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+            (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+        ]
+
+        result = []
+        for number, symbol in values:
+            while value >= number:
+                result.append(symbol)
+                value -= number
+
+        return "".join(result)
+
+    @staticmethod
+    def alphabetic_number(value: int) -> str:
+        if value <= 0:
+            return str(value)
+
+        result = ""
+        while value > 0:
+            value -= 1
+            result = chr(65 + (value % 26)) + result
+            value //= 26
+
+        return result
+
+    def format_number(self, value: int, fmt: str) -> str:
+        if fmt == "decimal":
+            return str(value)
+        if fmt == "decimalZero":
+            return f"{value:02d}"
+        if fmt == "upperRoman":
+            return self.roman_number(value)
+        if fmt == "lowerRoman":
+            return self.roman_number(value).lower()
+        if fmt == "upperLetter":
+            return self.alphabetic_number(value)
+        if fmt == "lowerLetter":
+            return self.alphabetic_number(value).lower()
+        return str(value)
+
+    def get_list_marker(self, num_id: str, ilvl: str, fmt: str) -> str:
+        levels = self.numbering.get(num_id, {})
+        level_data = levels.get(ilvl, {"fmt": fmt, "text": None, "start": 1})
+        current_level = int(ilvl)
+        key = (num_id, ilvl)
+        start = level_data.get("start", 1)
+
+        if key not in self.number_counters:
+            self.number_counters[key] = start - 1
+
+        self.number_counters[key] += 1
+        current_count = self.number_counters[key]
+
+        for deeper in levels:
+            if int(deeper) > current_level:
+                self.number_counters[(num_id, deeper)] = 0
+
+        lvl_text = level_data.get("text")
+
+        if lvl_text is not None:
+            if lvl_text == "":
+                return ""
+
+            def replace_level(match):
+                referenced_level = int(match.group(1)) - 1
+                ref_key = (num_id, str(referenced_level))
+                ref_data = levels.get(str(referenced_level), {})
+                ref_fmt = ref_data.get("fmt", "decimal")
+                ref_count = self.number_counters.get(ref_key, ref_data.get("start", 1))
+                return self.format_number(ref_count, ref_fmt)
+
+            return re.sub(r"%([1-9])", replace_level, lvl_text)
+
+        if fmt == "bullet":
+            return "•"
+        if fmt == "none":
+            return ""
+
+        return self.format_number(current_count, fmt) + "."
+
+    # ---------------------------------------------------------
+    # ALIGNMENT
+    # ---------------------------------------------------------
+
+    @staticmethod
+    def align_css(value: str) -> list[str]:
+        mapping = {
+            "left": "left",
+            "center": "center",
+            "right": "right",
+            "both": "justify",
+            "distribute": "justify",
+        }
+        return [f"text-align: {mapping[value]}"] if value in mapping else []
+
+    # ---------------------------------------------------------
+    # RUN FORMATTING
+    # ---------------------------------------------------------
+
+    def run_format(self, rpr: ET.Element | None) -> tuple[list[str], list[str]]:
+        css: list[str] = []
+        wrappers: list[str] = []
+
+        if rpr is None:
+            return css, wrappers
+
+        bold = rpr.find(qn("b"))
+        if bold is not None and attr(bold, "val") not in ("0", "false", "off"):
+            wrappers.append("strong")
+
+        italic = rpr.find(qn("i"))
+        if italic is not None and attr(italic, "val") not in ("0", "false", "off"):
+            wrappers.append("em")
+
+        underline = rpr.find(qn("u"))
+        if underline is not None and attr(underline, "val") != "none":
+            wrappers.append("u")
+
+        if rpr.find(qn("strike")) is not None or rpr.find(qn("dstrike")) is not None:
+            css.append("text-decoration: line-through")
+
+        color = rpr.find(qn("color"))
+        color_val = attr(color, "val") if color is not None else None
+
+        if color_val and color_val.lower() != "auto" and re.fullmatch(r"[0-9a-fA-F]{6}", color_val):
+            css.append(f"color: #{color_val}")
+
+        highlight = rpr.find(qn("highlight"))
+        hval = attr(highlight, "val") if highlight is not None else None
+
+        highlight_map = {
+            "yellow": "#ffff00", "green": "#00ff00", "cyan": "#00ffff",
+            "magenta": "#ff00ff", "blue": "#0000ff", "red": "#ff0000",
+            "darkBlue": "#000080", "darkCyan": "#008080", "darkGreen": "#008000",
+            "darkMagenta": "#800080", "darkRed": "#800000", "darkYellow": "#808000",
+            "darkGray": "#808080", "lightGray": "#c0c0c0", "black": "#000000",
+        }
+
+        if hval and hval.lower() != "none":
+            highlight_color = highlight_map.get(hval, hval)
+            if re.fullmatch(r"#[0-9a-fA-F]{6}", highlight_color):
+                css.append(f"background-color: {highlight_color}")
+
+        shd = rpr.find(qn("shd"))
+        fill = attr(shd, "fill") if shd is not None else None
+
+        if fill and fill.lower() != "auto" and re.fullmatch(r"[0-9a-fA-F]{6}", fill):
+            css.append(f"background-color: #{fill}")
+
+        size = rpr.find(qn("sz"))
+        size_val = attr(size, "val") if size is not None else None
+
+        if size_val and size_val.isdigit():
+            pts = int(size_val) / 2
+            if pts > 0:
+                css.append(f"font-size: {pts:g}pt")
+
+        va = rpr.find(qn("vertAlign"))
+        va_val = attr(va, "val") if va is not None else None
+
+        if va_val == "superscript":
+            wrappers.append("sup")
+        elif va_val == "subscript":
+            wrappers.append("sub")
+
+        return css, wrappers
+
+    # ---------------------------------------------------------
+    # INLINE HTML
+    # ---------------------------------------------------------
+
+    def apply_inline(self, text: str, css: list[str] | tuple[str, ...], wrappers: list[str] | tuple[str, ...]) -> str:
+        if not text:
+            return ""
+
+        out = escape_text(text)
+
+        for tag in wrappers:
+            out = f"<{tag}>{out}</{tag}>"
+
+        if css:
+            style = html.escape("; ".join(css), quote=True)
+            out = f'<span style="{style}">{out}</span>'
+
+        return out
+
+    def run_html(self, r: ET.Element, inherited_css: tuple[str, ...] = (), inherited_wrappers: tuple[str, ...] = ()) -> str:
+        rpr = r.find(qn("rPr"))
+        css, wrappers = self.run_format(rpr)
+        css = list(inherited_css) + css
+        wrappers = list(inherited_wrappers) + wrappers
+        parts: list[str] = []
+
+        for child in list(r):
+            if child.tag == qn("t"):
+                parts.append(self.apply_inline(child.text or "", css, wrappers))
+            elif child.tag == qn("tab"):
+                parts.append("&emsp;")
+            elif child.tag in (qn("br"), qn("cr")):
+                parts.append("<br>")
+            elif child.tag == qn("noBreakHyphen"):
+                parts.append("&#8209;")
+            elif child.tag == qn("softHyphen"):
+                parts.append("&shy;")
+            elif child.tag == qn("drawing"):
+                img = self.image_html(child)
+                if img:
+                    parts.append(img)
+
+        return "".join(parts)
+
+    # ---------------------------------------------------------
+    # IMAGE EXTRACTION
+    # ---------------------------------------------------------
+
+    def image_html(self, drawing: ET.Element) -> str:
+        blip = drawing.find(".//" + A + "blip")
+        if blip is None:
+            return ""
+
+        rid = blip.attrib.get(R + "embed")
+        if not rid or rid not in self.rels:
+            return ""
+
+        target = self.rels[rid].get("Target", "")
+        if not target or self.z is None:
+            return ""
+
+        if target.startswith("/"):
+            image_path = target.lstrip("/")
+        else:
+            image_path = posixpath.normpath(posixpath.join("word", target))
+
+        try:
+            data = self.z.read(image_path)
+        except KeyError:
+            return ""
+
+        mime = mimetypes.guess_type(image_path)[0] or "application/octet-stream"
+        encoded = base64.b64encode(data).decode("ascii")
+
+        return f'<img src="data:{mime};base64,{encoded}" alt="Embedded image">'
+
+    # ---------------------------------------------------------
+    # PARAGRAPH METADATA
+    # ---------------------------------------------------------
+
+    def paragraph_metadata(self, p: ET.Element) -> tuple[str | None, list[str], str | None, str | None]:
+        ppr = p.find(qn("pPr"))
+        style_id = None
+        css: list[str] = []
+        num_id = None
+        ilvl = None
+
+        if ppr is not None:
+            pstyle = ppr.find(qn("pStyle"))
+            style_id = attr(pstyle, "val") if pstyle is not None else None
+
+            jc = ppr.find(qn("jc"))
+            if jc is not None:
+                css.extend(self.align_css(attr(jc, "val") or ""))
+
+            numpr = ppr.find(qn("numPr"))
+            if numpr is not None:
+                ilvl_el = numpr.find(qn("ilvl"))
+                numid_el = numpr.find(qn("numId"))
+                ilvl = attr(ilvl_el, "val") if ilvl_el is not None else "0"
+                num_id = attr(numid_el, "val") if numid_el is not None else None
+
+        style_info = self.get_style_info(style_id)
+        if style_info:
+            css = list(style_info.para_css) + css
+
+        return style_id, css, num_id, ilvl
+
+    # ---------------------------------------------------------
+    # HEADING DETECTION
+    # ---------------------------------------------------------
+
+    def style_heading_level(self, style_id: str | None) -> int | None:
+        if not style_id:
+            return None
+
+        info = self.get_style_info(style_id)
+        if not info:
+            return None
+
+        if info.outline_level:
+            return max(1, min(6, info.outline_level))
+
+        name = (info.name or style_id).lower().replace(" ", "")
+        match = re.search(r"heading(\d+)", name)
+
+        if match:
+            return max(1, min(6, int(match.group(1))))
+
+        if name in {"title", "documenttitle"}:
+            return 1
+
+        return None
+
+    # ---------------------------------------------------------
+    # PARAGRAPH HTML
+    # ---------------------------------------------------------
+
+    def paragraph_html(self, p: ET.Element, in_table: bool = False) -> str:
+        style_id, para_css, num_id, ilvl = self.paragraph_metadata(p)
+        style_info = self.get_style_info(style_id)
+
+        inherited_css = style_info.run_css if style_info else ()
+        inherited_wrappers = style_info.run_wrappers if style_info else ()
+
+        parts: list[str] = []
+
+        for child in list(p):
+            if child.tag == qn("r"):
+                parts.append(self.run_html(child, inherited_css, inherited_wrappers))
+            elif child.tag == qn("hyperlink"):
+                parts.append(self.hyperlink_html(child, inherited_css, inherited_wrappers))
+
+        inner = "".join(parts).strip()
+        if not inner:
+            return ""
+
+        style_attr = ""
+        if para_css:
+            style_attr = f' style="{html.escape("; ".join(para_css), quote=True)}"'
+
+        heading_level = self.style_heading_level(style_id)
+        if heading_level:
+            return f"<h{heading_level}{style_attr}>{inner}</h{heading_level}>"
+
+        if num_id:
+            level = ilvl or "0"
+            level_data = self.numbering.get(num_id, {}).get(level, {})
+            fmt = level_data.get("fmt", "bullet")
+            marker = self.get_list_marker(num_id, level, fmt)
+
+            indent_left = level_data.get("indent_left")
+            if indent_left and indent_left.isdigit():
+                indent_px = round(int(indent_left) / 15)
+                para_css.append(f"margin-left: {indent_px}px")
+                style_attr = f' style="{html.escape("; ".join(para_css), quote=True)}"'
+
+            class_name = f"list-item indent-{level}"
+            marker_html = f'<span class="list-marker">{escape_text(marker)}</span>'
+
+            return (
+                f'<p class="{class_name}"{style_attr}>'
+                f'{marker_html}'
+                f'<span class="list-content">{inner}</span>'
+                f'</p>'
+            )
+
+        return f"<p{style_attr}>{inner}</p>"
+
+    # ---------------------------------------------------------
+    # HYPERLINKS
+    # ---------------------------------------------------------
+
+    def hyperlink_html(self, h: ET.Element, inherited_css: tuple[str, ...], inherited_wrappers: tuple[str, ...]) -> str:
+        inner = "".join(
+            self.run_html(r, inherited_css, inherited_wrappers)
+            for r in h.findall(qn("r"))
+        )
+
+        if not inner:
+            return ""
+
+        rid = h.attrib.get(R + "id")
+        anchor = attr(h, "anchor")
+        href = "#"
+
+        if rid and rid in self.rels:
+            rel = self.rels[rid]
+            href = rel.get("Target", "#")
+            if rel.get("TargetMode") != "External":
+                href = "#"
+        elif anchor:
+            href = "#" + anchor
+
+        return f'<a href="{html.escape(href, quote=True)}">{inner}</a>'
+
+    # ---------------------------------------------------------
+    # TABLE CELL
+    # ---------------------------------------------------------
+
+    def cell_html(self, tc: ET.Element) -> str:
+        parts: list[str] = []
+
+        for child in list(tc):
+            if child.tag == qn("p"):
+                para = self.paragraph_html(child, in_table=True)
+                if para:
+                    parts.append(para)
+            elif child.tag == qn("tbl"):
+                parts.append(self.table_html(child))
+
+        return "\n".join(parts) if parts else "&nbsp;"
+
+    # ---------------------------------------------------------
+    # TABLE CELL PROPERTIES
+    # ---------------------------------------------------------
+
+    def cell_properties(self, tc: ET.Element) -> tuple[int, str | None, list[str]]:
+        tcpr = tc.find(qn("tcPr"))
+        colspan = 1
+        vmerge = None
+        css: list[str] = []
+
+        if tcpr is None:
+            return colspan, vmerge, css
+
+        gs = tcpr.find(qn("gridSpan"))
+        if gs is not None:
+            try:
+                colspan = max(1, int(attr(gs, "val") or "1"))
+            except ValueError:
+                colspan = 1
+
+        vm = tcpr.find(qn("vMerge"))
+        if vm is not None:
+            vmerge = attr(vm, "val") or "continue"
+
+        shade = tcpr.find(qn("shd"))
+        fill = attr(shade, "fill") if shade is not None else None
+
+        if fill and fill.lower() != "auto" and re.fullmatch(r"[0-9a-fA-F]{6}", fill):
+            css.append(f"background-color: #{fill}")
+
+        tcw = tcpr.find(qn("tcW"))
+        wval = attr(tcw, "w") if tcw is not None else None
+        wtype = attr(tcw, "type") if tcw is not None else None
+
+        if wval and wval.isdigit():
+            if wtype == "dxa":
+                px = int((int(wval) / 20) * 1.333)
+                if px > 20:
+                    css.append(f"width: {px}px")
+            elif wtype == "pct":
+                pct = int(wval) / 50
+                if pct > 0:
+                    css.append(f"width: {pct:g}%")
+
+        v_align = tcpr.find(qn("vAlign"))
+        vval = attr(v_align, "val") if v_align is not None else None
+
+        if vval:
+            css.append(f"vertical-align: {'middle' if vval == 'center' else vval}")
+
+        return colspan, vmerge, css
+
+    # ---------------------------------------------------------
+    # TABLE GRID / ROWSPAN
+    # ---------------------------------------------------------
+
+    def table_grid(self, tbl: ET.Element) -> list[list[dict]]:
+        rows: list[list[dict]] = []
+
+        for tr in tbl.findall(qn("tr")):
+            row: list[dict] = []
+            col = 0
+
+            for tc in tr.findall(qn("tc")):
+                colspan, vmerge, css = self.cell_properties(tc)
+
+                row.append({
+                    "tc": tc,
+                    "col": col,
+                    "colspan": colspan,
+                    "vmerge": vmerge,
+                    "css": css,
+                    "skip": False,
+                    "rowspan": 1,
+                })
+
+                col += colspan
+
+            rows.append(row)
+
+        for r_idx, row in enumerate(rows):
+            for cell in row:
+                if cell["vmerge"] != "restart":
+                    continue
+
+                base_col = cell["col"]
+                span = 1
+
+                for rr in range(r_idx + 1, len(rows)):
+                    match = next((c for c in rows[rr] if c["col"] == base_col), None)
+
+                    if match is not None and match["vmerge"] == "continue":
+                        match["skip"] = True
+                        span += 1
+                    else:
+                        break
+
+                cell["rowspan"] = span
+
+        return rows
+
+    # ---------------------------------------------------------
+    # TABLE HTML
+    # ---------------------------------------------------------
+
+    def table_html(self, tbl: ET.Element) -> str:
+        rows = self.table_grid(tbl)
+        html_rows: list[str] = ["<table>"]
+
+        for r_idx, row in enumerate(rows):
+            html_rows.append("<tr>")
+
+            for cell in row:
+                if cell["skip"]:
+                    continue
+
+                attrs: list[str] = []
+
+                if cell["colspan"] > 1:
+                    attrs.append(f'colspan="{cell["colspan"]}"')
+                if cell["rowspan"] > 1:
+                    attrs.append(f'rowspan="{cell["rowspan"]}"')
+                if cell["css"]:
+                    attrs.append(f'style="{html.escape("; ".join(cell["css"]), quote=True)}"')
+
+                attr_text = " " + " ".join(attrs) if attrs else ""
+                tag = "th" if r_idx == 0 else "td"
+
+                html_rows.append(
+                    f"<{tag}{attr_text}>{self.cell_html(cell['tc'])}</{tag}>"
+                )
+
+            html_rows.append("</tr>")
+
+        html_rows.append("</table>")
+        return "\n".join(html_rows)
+
+    # ---------------------------------------------------------
+    # FINAL HTML WRAPPER
+    # ---------------------------------------------------------
+
+    def wrap_html(self, body_html: str) -> str:
+        title = html.escape(self.docx_path.stem)
+
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+
+<style>
+:root {{
+    --accent: #05639D;
+    --accent-dark: #045A91;
+    --border: #4b5563;
+    --header-bg: #f3f6f9;
+    --text: #111827;
+}}
+
+* {{ box-sizing: border-box; }}
+
+body {{
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 14px;
+    line-height: 1.42;
+    color: var(--text);
+    background: #ffffff;
+    margin: 0;
+    padding: 32px;
+}}
+
+.document {{
+    max-width: 1180px;
+    margin: 0 auto;
+}}
+
+h1, h2, h3, h4, h5, h6 {{
+    color: var(--accent);
+    line-height: 1.2;
+    margin: 22px 0 10px;
+}}
+
+h1 {{ font-size: 22px; }}
+h2 {{ font-size: 19px; }}
+h3 {{ font-size: 17px; }}
+
+p {{ margin: 6px 0; }}
+
+a {{
+    color: var(--accent-dark);
+    text-decoration: underline;
+}}
+
+table {{
+    border-collapse: collapse;
+    width: 100%;
+    margin: 12px 0 18px;
+    table-layout: auto;
+}}
+
+th, td {{
+    border: 1px solid var(--border);
+    padding: 7px 9px;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}}
+
+th {{
+    background: var(--header-bg);
+    font-weight: 700;
+}}
+
+td p, th p {{ margin: 3px 0; }}
+
+table table {{
+    margin: 6px 0;
+    font-size: 13px;
+}}
+
+table table th, table table td {{
+    padding: 5px 7px;
+}}
+
+/* Lists */
+
+.list-item {{
+    display: flex;
+    align-items: flex-start;
+    margin: 5px 0;
+    margin-left: 1.1rem;
+}}
+
+.list-marker {{
+    display: inline-block;
+    flex: 0 0 auto;
+    min-width: 2rem;
+    padding-right: 5px;
+    text-align: left;
+}}
+
+.list-content {{
+    flex: 1;
+    min-width: 0;
+}}
+
+.list-item.indent-1 {{ margin-left: 2.5rem; }}
+.list-item.indent-2 {{ margin-left: 4rem; }}
+.list-item.indent-3 {{ margin-left: 5.5rem; }}
+.list-item.indent-4 {{ margin-left: 7rem; }}
+.list-item.indent-5 {{ margin-left: 8.5rem; }}
+
+img {{
+    max-width: 100%;
+    height: auto;
+}}
+
+@media print {{
+    body {{ padding: 18mm; }}
+    .document {{ max-width: none; }}
+}}
+</style>
+</head>
+
+<body>
+<div class="document">
+{body_html}
+</div>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------
+# PUBLIC CONVERSION FUNCTION
+# ---------------------------------------------------------
+
+def convert_docx_to_html(docx_path: str | Path, output_html_path: str | Path) -> Path:
+    return DocxHtmlConverter(docx_path).convert(output_html_path)
+
+
+# ---------------------------------------------------------
+# EXECUTION
+# ---------------------------------------------------------
+
+if __name__ == "__main__":
+    input_file = Path(r"C:\Users\nisg_prashanthv\Downloads\html_docx\Rationalized_DAN _Draft_MFI.docx")
+    output_file = Path("Rationalized_DAN_MFI.html")
+
+    result = convert_docx_to_html(input_file, output_file)
+    print(f"Conversion completed successfully: {result.resolve()}")
